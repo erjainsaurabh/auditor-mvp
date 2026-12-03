@@ -119,6 +119,77 @@ def replay_selector(
     return "error: all selectors failed"
 
 
+def _page_text(session: Any) -> str | None:
+    """Visible text of the page and all its frames, or None if it can't be read.
+
+    Used to tell whether a replayed select actually changed the page (a filter chip
+    appearing, a value showing) independent of the aria snapshot's focused view.
+    """
+    try:
+        parts = []
+        for frame in session._page.frames:
+            try:
+                parts.append(frame.inner_text("body"))
+            except Exception:
+                continue
+        return "\n".join(parts)
+    except Exception:
+        return None
+
+
+def _select_took_effect(session: Any, before: str | None, value: str, timeout_ms: int = 3000) -> bool:
+    """True if the page changed after a replayed select AND now shows the chosen value.
+
+    A select that reports success but changes nothing (e.g. the xpath hit a hidden or
+    wrong control) must not let replay carry on: later steps and the verdict would then
+    run against a page missing that filter. If the page text can't be read, don't block.
+    """
+    if before is None or not value:
+        return True
+    waited = 0
+    while True:
+        after = _page_text(session)
+        if after is None:
+            return True
+        if after != before and value.lower() in after.lower():
+            return True
+        if waited >= timeout_ms:
+            return False
+        session._page.wait_for_timeout(300)
+        waited += 300
+
+
+_VERDICT_CHECK_PROMPT = (
+    "You are checking one step of an automated web test.\n"
+    "Step: {description}\n"
+    "Expected outcome: {expected}\n\n"
+    "Below is the current page (accessibility snapshot). Decide whether the page shows the "
+    "expected outcome. Look at the actual content, not only labels or filter text: for example, "
+    "if a list is expected it must contain rows, and if rows should match filters they must.\n"
+    "Answer on the first line with PASS or FAIL, then one short sentence why.\n\n"
+    "{snapshot}"
+)
+
+
+def _llm_confirms(llm: Any, step: Step, snapshot: str) -> tuple[bool, str]:
+    """Ask the fast model whether the page shows the step's expected outcome.
+
+    Fails open: if there is no client or the call errors (rate limit, content filter),
+    replay keeps its string-assertion result rather than forcing a full ReAct run.
+    """
+    if llm is None:
+        return True, ""
+    prompt = _VERDICT_CHECK_PROMPT.format(
+        description=step.description, expected=step.expected, snapshot=snapshot[:12000]
+    )
+    try:
+        answer = llm.extract(prompt, {"step_id": step.id, "purpose": "replay_verdict_check"}).strip()
+    except Exception as exc:
+        log.warning("replay verdict check skipped — %s", exc, extra={"event": "replay_verdict_check_error", "step_id": step.id})
+        return True, ""
+    return answer.upper().startswith("PASS"), answer
+
+
 class FingerprintReplayer:
     """Replays a stored fingerprint deterministically — no LLM involved."""
 
@@ -131,6 +202,7 @@ class FingerprintReplayer:
         snap: dict[str, str],
         session_data: dict[str, str] | None = None,
         skip_navigate: bool = False,
+        llm: Any = None,            # LLMClient — used for the fast-model verdict check
     ) -> StepStatus | None:
         """
         Attempt to replay a fingerprint.
@@ -190,10 +262,14 @@ class FingerprintReplayer:
                     raw_value,
                 )
                 container_attr = args.get("container_attribute") or args.get("scoped_selector", "")
+                text_before = _page_text(session)
                 result = session.select_filter(filter_label, option_value, container_attr)
                 evidence.log_action(f"select_filter({filter_label!r}, {option_value!r}) [replay]", result)
                 if result.startswith("error"):
                     log.debug("replay failed — select_filter error", extra={"event": "replay_fail", "step_id": step.id, "tool": "select_filter", "result": result[:200]})
+                    return None
+                if not _select_took_effect(session, text_before, option_value):
+                    log.debug("replay failed — select_filter had no effect", extra={"event": "replay_fail", "step_id": step.id, "tool": "select_filter", "filter": filter_label})
                     return None
                 session._last_interacted_label = filter_label.rstrip(" *").strip()
 
@@ -205,6 +281,7 @@ class FingerprintReplayer:
                     lambda m: step.data.get(m.group(1), sd.get(m.group(1), m.group(0))),
                     raw_value,
                 )
+                text_before = _page_text(session)
                 xpath_sels = [s for s in action.selectors if s.type in ("xpath", "xpath_structural")]
                 if xpath_sels:
                     sel = xpath_sels[0]
@@ -219,6 +296,9 @@ class FingerprintReplayer:
                     result = session.select_option(field_label, option_value)
                 evidence.log_action(f"select_option({field_label!r}, {option_value!r}) [replay]", result)
                 if result.startswith("error"):
+                    return None
+                if not _select_took_effect(session, text_before, option_value):
+                    log.debug("replay failed — select_option had no effect", extra={"event": "replay_fail", "step_id": step.id, "tool": "select_option", "field": field_label})
                     return None
                 session._last_interacted_label = field_label.rstrip(" *").strip()
 
@@ -334,15 +414,32 @@ class FingerprintReplayer:
                 evidence.log_action(f"take_screenshot(label={label!r}) [replay]", path)
 
             elif tool == "verify_claim":
-                if action.assertions:
-                    session.page.wait_for_timeout(1500)
+                # Poll instead of a fixed wait: re-read the page until every assertion
+                # holds (page finished loading) or the deadline passes. Nothing here
+                # assumes what the page contains, so it works for steps with no table.
+                try:
+                    session._page.wait_for_load_state("networkidle", timeout=3000)
+                except Exception:
+                    pass
+                deadline_ms, waited_ms = 10000, 0
+                while True:
                     last_snapshot = session.read_page()
-                    snap_from_messages(
-                        [{"role": "tool", "content": last_snapshot}], snap
-                    )
                     snapshot_lower = last_snapshot.lower()
-                    if not all(a.lower() in snapshot_lower for a in action.assertions):
+                    if not action.assertions or all(a.lower() in snapshot_lower for a in action.assertions):
+                        break
+                    if waited_ms >= deadline_ms:
                         return None  # page content changed — fall back to ReAct
+                    session.page.wait_for_timeout(1000)
+                    waited_ms += 1000
+                snap_from_messages(
+                    [{"role": "tool", "content": last_snapshot}], snap
+                )
+
+                passed, answer = _llm_confirms(llm, step, last_snapshot)
+                if not passed:
+                    log.info("replay verdict check failed — falling back to ReAct", extra={"event": "replay_verdict_check_fail", "step_id": step.id, "answer": answer[:300]})
+                    console.print(f"           [dim yellow]replay verdict check failed: {answer[:150]}[/dim yellow]")
+                    return None
 
                 verdict = args.get("verdict", "verified")
                 confidence = args.get("confidence", "high")
@@ -351,7 +448,7 @@ class FingerprintReplayer:
                 evidence.save_screenshot(session.page, f"{step.id}_verdict_{verdict}")
                 if xpath:
                     session._unhighlight_element(xpath)
-                evidence.set_verdict(verdict, confidence, f"[replay] {reasoning[:200]}")
+                evidence.set_verdict(verdict, confidence, f"[replay] {reasoning}")
                 step.status = StepStatus(verdict)
                 log.debug("replay succeeded", extra={"event": "replay_success", "step_id": step.id, "verdict": verdict, "url": session.current_url()})
                 return step.status

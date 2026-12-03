@@ -459,7 +459,7 @@ def _react_loop(
         url_before_replay = session.current_url()
         replay_snap: dict[str, str] = snap if snap is not None else {}
         status = _replayer.try_replay(
-            step, session, evidence, fp_for_step, replay_snap, session_data, skip_navigate=skip_navigate
+            step, session, evidence, fp_for_step, replay_snap, session_data, skip_navigate=skip_navigate, llm=llm
         )
         if snap is not None:
             snap.update(replay_snap)
