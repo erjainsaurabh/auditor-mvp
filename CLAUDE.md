@@ -50,7 +50,7 @@ hand-written YAML claims.
 ```
 flowprobe/
 ├── AUDITOR_AGENT_FRAMEWORK.md   # full framework spec
-├── config.yaml                  # base_url, LLM model strings, agent limits
+├── test_data.yaml               # base_url + credentials + form values (per environment)
 ├── claims.yaml                  # what to verify — hand-written (MVP/V1.2), LLM-generated (V1.4+)
 ├── fingerprints.yaml            # how to verify it — machine-maintained, created at runtime
 ├── run.py                       # entrypoint: python run.py claims.yaml
@@ -73,7 +73,7 @@ flowprobe/
 ```
 claims.yaml          → what to verify       (spec-level, stable, human/LLM authored)
 fingerprints.yaml    → how to verify it     (DOM-level, machine-maintained, evolves with UI)
-config.yaml          → where to run it      (environment: base_url, credentials)
+test_data.yaml      → where to run it      (environment: base_url, credentials)
 ```
 
 `claims.yaml` and `fingerprints.yaml` are environment-agnostic — DOM structure

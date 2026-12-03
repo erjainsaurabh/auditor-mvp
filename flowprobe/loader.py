@@ -108,7 +108,6 @@ class Flow(BaseModel):
 
 
 class FlowFile(BaseModel):
-    config: dict[str, Any] = Field(default_factory=dict)
     flows: list[Flow] = Field(default_factory=list)
 
     @property
@@ -204,8 +203,6 @@ def load_flows(*paths: str | Path, test_data_path: str | Path | None = None) -> 
     for path in paths:
         raw = yaml.safe_load(Path(path).read_text())
         ff = FlowFile.model_validate(raw)
-        if ff.config and not merged.config:
-            merged.config = ff.config
         # Tag every step with the YAML stem so the fingerprint router can scope
         # fingerprints by (source_file, step_id) — avoids collisions when multiple
         # YAML files share step IDs like step_001.

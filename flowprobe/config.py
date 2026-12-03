@@ -24,7 +24,6 @@ class Settings(BaseSettings):
     log_response_max_chars: int = 0
 
     # ── App / Browser ─────────────────────────────────────────────────────────
-    base_url: str = ""
     login_url: str = ""
     platform: str = ""
     flowprobe_headless: bool = False

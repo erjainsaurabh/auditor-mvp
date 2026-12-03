@@ -17,7 +17,7 @@ from flowprobe.agent import run_test_condition
 from flowprobe.fingerprint import FingerprintRouter, FingerprintStore
 from flowprobe.graph import build_condition_graph, cascade_condition_failure, condition_execution_order, mark_conditions_blocked
 from flowprobe.llm_client import LLMClient
-from flowprobe.loader import ConditionStatus, load_flows
+from flowprobe.loader import ConditionStatus, load_flows, load_test_data
 from flowprobe.report import print_summary, write_report
 from flowprobe.pattern_inventory import PatternInventory
 from flowprobe.strategy_stats import StrategyStats
@@ -58,13 +58,14 @@ def run_audit(
     run_id = run_id or f"run_{uuid.uuid4().hex[:8]}"
     output_dir = Path(settings.evidence_output_dir)
 
-    # Flow YAML config section can override base_url — this is how
-    # the TestManagement app injects the environment base_url into each run.
-    base_url = settings.base_url
-    flow_base_url = flow_file.config.get("base_url") if flow_file.config else None
-    if flow_base_url:
-        log.info("base_url overridden by flow YAML: %s", flow_base_url)
-        base_url = flow_base_url
+    # base_url is environment-specific, so it lives only in the test data file
+    # (TestManagement writes it there per environment).
+    base_url = load_test_data(data_path).get("base_url", "").strip()
+    if not base_url:
+        raise SystemExit(
+            "base_url is not set. Add `base_url: https://<host>/<root>` to the test data file "
+            f"({data_path or 'test_data.yaml'})."
+        )
 
     log.info(
         "run_id=%s  flows=%d  test_conditions=%d  steps=%d",
