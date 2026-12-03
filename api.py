@@ -34,7 +34,7 @@ except Exception:
 log = get_logger("api")
 
 from run import run_audit
-from flowprobe.storage.object_store import upload_run_downloads
+from flowprobe.storage.object_store import upload_run_downloads, upload_run_evidence
 
 # ---------------------------------------------------------------------------
 # Job store — in-memory, sufficient for single-instance deployments
@@ -161,6 +161,33 @@ def _inject_artifact_urls(report: dict, url_map: dict[str, str]) -> None:
                     (step.get("evidence") or {}).get("artifact") and step["evidence"]["artifact"].update({"url": artifact["url"]})
 
 
+def _inject_evidence_urls(report: dict, url_map: dict[str, str]) -> None:
+    """Add presigned URLs for each step's screenshots and evidence.json to the report.
+
+    url_map keys are "{step_id}/{filename}" as returned by upload_run_evidence().
+    Adds evidence.screenshot_urls ([{file, url}]) and evidence.evidence_url; the
+    existing evidence.screenshots path list is left untouched.
+    """
+    for flow in report.get("flows", []):
+        for tc in flow.get("test_conditions", []):
+            for step in tc.get("steps", []):
+                evidence = step.get("evidence")
+                if not evidence:
+                    continue
+                step_id = step.get("id")
+                shots = []
+                for path in evidence.get("screenshots", []):
+                    name = Path(path).name
+                    url = url_map.get(f"{step_id}/{name}")
+                    if url:
+                        shots.append({"file": name, "url": url})
+                if shots:
+                    evidence["screenshot_urls"] = shots
+                evidence_url = url_map.get(f"{step_id}/evidence.json")
+                if evidence_url:
+                    evidence["evidence_url"] = evidence_url
+
+
 # ---------------------------------------------------------------------------
 # Background worker
 # ---------------------------------------------------------------------------
@@ -208,7 +235,17 @@ def _execute(job: _Job, yaml_paths: list[Path], data_path: Path | None) -> None:
             except Exception as upload_exc:
                 log.warning("run %s — object storage unavailable, skipping upload: %s", job.run_id, upload_exc)
         else:
-            log.info("run %s — no artifacts declared, skipping object storage upload", job.run_id)
+            log.info("run %s — no artifacts declared, skipping downloads upload", job.run_id)
+
+        # Screenshots + per-step evidence.json go to object storage for every run so
+        # testers can open them without access to the server.
+        try:
+            evidence_urls = upload_run_evidence(job.run_id)
+            if evidence_urls:
+                _inject_evidence_urls(report, evidence_urls)
+                report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        except Exception as upload_exc:
+            log.warning("run %s — evidence upload failed, skipping: %s", job.run_id, upload_exc)
 
         with _jobs_lock:
             job.report = report
